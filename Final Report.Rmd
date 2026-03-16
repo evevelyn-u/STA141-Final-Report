@@ -1,0 +1,235 @@
+---
+title: "Final Report"
+author: "Evelyn Jiang"
+date: "2026-03-11"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+library(tidyverse)
+library(dplyr)
+library(maps)
+library(randomForest)
+library(pROC)
+library(ggplot2)
+```
+
+# Abstract
+
+Wildfires in the United States are causing increasingly severe environmental and economic risks. Therefore, understanding and predicting wildfire occurrence is important for prevention and resource management. By using `wildfires_sample_100k` dataset, we defined a major wildfire as a fire with size at least 300 acres and constructed a state-month level binary classification dataset. Strong spatial concentration of major wildfires and seasonal pattern were suggested by exploratory data analysis, so the logistic regression and random dataest models were fitted using a temporal train-test split and test-set AUC. Finally, the model evaluations showed that a simple and interpretable model can capture wildfire risk when the main predictive structure is driven by location and seasonality, but additional predictors or more flexible methods should be also considered to refine prediction.
+
+
+# 1. Data Preprocessing
+
+## 1.1 Major Wildfires Definition
+```{r}
+wildfires = read.csv(file = "/Users/jiangjiayu/Desktop/STA141AW26/Mid Report/wildfires_sample_100k.csv")
+
+major_fires = wildfires |> 
+  filter(FIRE_SIZE >= 300)
+nrow(wildfires)
+nrow(major_fires)
+
+ggplot(wildfires, aes(x = FIRE_SIZE)) +
+  geom_histogram(bins = 50, fill = "lightblue", color= "white", alpha = 0.8) +
+  scale_x_log10(labels = scales::comma) +
+  geom_vline(xintercept = 300, color = "red", linetype = "dashed", size = 0.5) +
+  annotate("text", x = 500, y = 8000, label = "Threshold: 300 acres", color = "red", hjust = 0) +
+  labs(title = "Distribution of Wildfire Sizes (Log Scale)",
+       x = "Fire Size (acres, log10 scale)",
+       y = "Count") +
+  theme_minimal()
+```
+
+As shown in the figure, the distribution of fire size is heavily right-skewed, meaning that wildfires vary significantly in scale. The median fire size is 1 acre, meaning that most recorded events being very small. To develop an effective predictive model, we filtered the dataset to include only major wildfire events. This report defines a major wildfire as an event with a final burned area of 300 acres or more, as shown in the cut-off red line. All subsequent exploratory analyses and modeling work are based on this filtered subset.
+
+## 1.2 Spatio-Temporal Unit Definition
+
+We define the spatial unit as a state and temporal unit by a month to better capture the strong seasonal patterns of wildfires observed in the initial EDA. We have a total of 14,976 potential prediction units. Therefore, the goal of our prediction model is to predict whether a wildfire will occur in a certain state during a specific month.
+```{r}
+major_fires = major_fires |>
+  mutate(FIRE_DATE = as.Date(paste(FIRE_YEAR, DISCOVERY_DOY), format = "%Y %j"),
+         Month = as.numeric(format(FIRE_DATE, "%m")))
+head(major_fires |> select(FIRE_YEAR, Month, FIRE_SIZE))
+
+years = 1992:2015
+months = 1:12
+states = unique(wildfires$STATE)
+analysis_grid = expand_grid(
+  FIRE_YEAR = years,
+  Month = months,
+  STATE = states
+)
+
+nrow(analysis_grid)
+```
+
+## 1.3 Target Variables and Missingg Data
+
+1) Y is our binary dependent variable. If at least one fire with a burn area greater than or equal to 300 acres is observed within a specific State-Month-Year cell, then Y = 1; otherwise, Y = 0.
+2) Our predictor variables X are defined as `Month` and `STATE`, and we convert these two variables into categorical data.
+3) From midterm report, variables such as `COMPLEX_NAME` and `MTBS_ID` were found to be over 98% missing. So these variables were excluded from the predictive model to prevent noise and ensure computational efficiency. 
+```{r}
+fire_occurrence = major_fires |>
+  group_by(FIRE_YEAR, Month, STATE) |>
+  summarise(Has_Major_Fire = 1, .groups = "drop")
+
+final_data = analysis_grid |>
+  left_join(fire_occurrence, by = c("FIRE_YEAR", "Month", "STATE")) |>
+  mutate(Has_Major_Fire = replace_na(Has_Major_Fire, 0),
+        Month = as.factor(Month),
+        STATE = as.factor(STATE)
+        )
+glimpse(final_data)
+
+```
+
+## 1.4 Data Summary
+
+```{r}
+summary_table = final_data |>
+  count(Has_Major_Fire) |>
+  mutate(Percentage = round(n/sum(n)* 100, 2),
+         Status = ifelse(Has_Major_Fire == 1, "Major Fire (Y=1)", "No Major Fire (Y=0)"))
+print(summary_table)
+head(final_data)
+
+```
+The final modeling dataset includes 14,976 spatio-temporal observations, covering monthly data from 52 regions between 1992 and 2015. As shown in the summary table, major wildfires represent relatively rare events, accounting for only 6.08% (910 units) of the total observations, indicating significant class imbalance.
+
+# 2. EDA
+
+## 2.1 Spatial Distribution of Wildfires
+```{r}
+us_map = map_data("state")
+
+ggplot(major_fires, aes(x = LONGITUDE, y = LATITUDE)) +
+  geom_point(aes(color = STATE), alpha = 0.4, size = 0.5) +
+  geom_polygon(data = us_map, aes(x = long, y = lat, group = group),
+               color = "black", fill = NA, size = 0.2) +
+  labs(title = "Spatial Distribution of Major Wildfires",
+       x = "Longitude", y = "Latitude") +
+  theme_minimal() +
+  theme(legend.position = "none")
+```
+
+The map figure shows the geographic distribution of major wildfires across the United States. Major wildfires are primarily clustered in the western regions, particularly in California and its neighboring states, with notable concentrations also appearing in Texas and parts of the southeastern United States. In contrast, most areas of the Midwest and Northeast experience fewer major wildfires. This clear spatial variation indicates that geographic location is closely linked to wildfire risk.
+
+## 2.2 Temporal and Seasonal Patterns
+```{r}
+monthly_trends = major_fires |>
+  count(Month)
+ggplot(monthly_trends, aes(x = Month, y = n))+
+  geom_line()+
+  geom_point(color = "red", size = 2)+
+  scale_x_continuous(breaks = 1:12)+
+  labs(title = "Seasonal Distribution of Major Wildfires",
+       x = "Month",
+       y = "Number of Major Fires") +
+  theme_minimal()
+```
+
+The line chart shows a clear seasonal trend that major wildfire events increase sharply from May to June, reaching a significant peak in August during the summer. By contrast, the frequency of wildfire almost approaches zero during the winter months. This indicates that wildfires are closely tied to the season, making the month an important variable in subsequent predictive models.
+
+# 3. Modeling
+
+## 3.1 Baseline Model
+
+In this section, our baseline model using logistic regression to estimate the probability of a major wildfire. Because our target variable `Has_Major_Fire` is binary (0 or 1), logistic regression is the most appropriate statistical method. Two primary categorical predictors are: `Month`, to capture seasonality, and `STATE`, to capture geographic risk. 
+```{r}
+baseline_model = glm(Has_Major_Fire ~ Month + STATE, 
+                      data = final_data, 
+                      family = "binomial")
+```
+
+## 3.2 Proposed Model
+
+To address the limitations of the baseline model, we propose a Random Forest classifier. Wildfire risk is driven by highly complex, nonlinear relationships, and interactions between predictors cannot be fully captured by logistic regression. Random Forest is suitable since it can automatically combine spatial clusters and seasonal patterns and therefore providing strong predictive performance in classification tasks.
+The actual model fitting and validation are conducted in Section 4 using a temporally separated training and test set.
+```{r}
+randomForest(as.factor(Has_Major_Fire) ~ STATE + Month, 
+             data = final_data)
+```
+
+
+# 4. Model Fitting
+
+## 4.1 Temporal Train-Test Split
+
+We use a temporal train-test split to predict performance and prevent data leakage. Data from before 2010, representing earlier years, was used to train the model, while data from 2010 and later was used for testing. This division aligns with the temporal structure of the data and better reflects real-world forecasting scenarios, where only past information can be used to predict future wildfire occurrences. This split also reserve a large time volume for later out-of-sample evaluation.
+```{r}
+train = final_data |> filter(FIRE_YEAR < 2010)
+test  = final_data |> filter(FIRE_YEAR >= 2010)
+
+nrow(train)
+nrow(test)
+
+table(train$Has_Major_Fire)
+table(test$Has_Major_Fire)
+```
+The temporal split gives 11,232 training observations and 3,744 test observations. In both subsets, the positive class (Has_Major_Fire = 1) have approximately 6% of the data, indicating a consistent but imbalanced class distribution. 
+
+## 4.2 Logistic Regression
+
+We first fit the baseline logistic regression model using the training data.
+```{r}
+logit_model = glm(Has_Major_Fire ~ Month + STATE,
+                  data = train,
+                  family = "binomial")
+pred_reg = predict(logit_model, newdata = test, type = "response")
+logit_roc = roc(test$Has_Major_Fire, pred_reg)
+logit_auc = auc(logit_roc)
+
+logit_auc
+```
+The AUC value of the logistic regression model on the test set is 0.8375, indicating that it has strong predictive power in distinguishing between fire and non-fire observations.
+
+## 4.3 Random Forest
+
+We next fit a Random Forest classifier using the same training data and the same predictors. Compared with LR, RF is more flexible and can capture nonlinear relationships and interactions automatically. I then again evaluate its predictive performance on the temporal test set using the ROC curve and AUC.
+```{r}
+rf_model = randomForest(as.factor(Has_Major_Fire) ~ Month + STATE,
+                        data = train)
+
+rf_prob = predict(rf_model, newdata = test, type = "prob")[, 2]
+rf_roc = roc(test$Has_Major_Fire, rf_prob)
+rf_auc = auc(rf_roc)
+
+rf_auc
+```
+Surprisingly, the AUC value of the random forest model on the test set is 0.7908, which performed poorer than logistic regression model. It may have overfit the training data on 1992-2010 by memorizing historical noise and overly specific temporal-spatial interactions.
+
+## 4.4 Model Comparison
+
+```{r}
+model_auc = data.frame(
+  Model = c("Logistic Regression", "Random Forest"),
+  AUC = c(as.numeric(logit_auc), as.numeric(rf_auc))
+)
+
+knitr::kable(model_auc, digits = 3, caption = "Test-set AUC for the two models")
+
+ggroc(list(
+  "Logistic Regression" = logit_roc,
+  "Random Forest" = rf_roc
+), legacy.axes = TRUE) +
+  geom_abline(intercept = 0, slope = 1, linetype = "dashed") +
+  labs(
+    title = "ROC Curves for Logistic Regression and Random Forest",
+    x = "False Positive Rate",
+    y = "True Positive Rate",
+    color = "Model"
+  ) +
+  theme_minimal()
+```
+
+The figure compare the predictive performance of two models on the temporal test set. The AUC of logistic regression model is 0.837, while the random forest model achieved an AUC of 0.791. Shown by the ROC curve lying above the diagonal reference line, both models outperform random guessing. However, the logistic regression model is better at distinguishing between fire and non-fire observations and outperforms the random forest model on the test set. One possible explanation is that the primary predictive structure in this data is already captured by the strong seasonal and spatial effects of `Month` and `STATE`. So the additional flexibility of random forest model doesn't improve out-of-sample predictive performance, and therefore the logistic regression model works better here.
+
+# 5. Summary
+
+In this project, I used historical wildfire data to predict whether a major wildfire would happen for a certain state-month observation in the United States. After defining a major wildfire as one with fire size at least 300acres, I constructed a binary classification dataset using `Month`, `STATE` and `FIRE_YEAR`.
+According to EDA, major wildfires were spatially clustered in the Western U.S. and Southeast parts including Texas. In addition, wildfire showed strong seasonality that summer months occur the most. The findings suggest the use of `Month` and `STATE` as key predictors in the models.
+The two models I fitted is a baseline logistic regression model and a random forest classifier. To avoid data leakage and follow the temporal structure of the data, I used observations before 2010 for training and 2010 and after for testing. Model performance was evaluated using AUC, and the logistic regression performed better.
+Overall, the results suggest that a simple model generalized better when the main predictive structure is driven by strong seasonal and spatial effects. In future work, additional predictors or more flexible methods could be explored to determine whether predictive performance can be further improved.
